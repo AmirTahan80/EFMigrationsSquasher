@@ -84,23 +84,31 @@ public static class SquashHelper
             Console.WriteLine("✅ Project and migrations directory verified!");
             Console.WriteLine($"📁 Migrations folder: {migrationsFolder}");
 
+            var migrationSquasher = new MigrationSquasher(projectPath, contextName, migrationsFolder);
+            migrationSquasher.ValidateInputs(migrationSquasher.GetExistingMigrationFiles());
+
+            if (optimize && !dryRun)
+                throw new InvalidOperationException("Optimization requires --dry-run. No database update was attempted.");
+
             if (updateDatabase && !dryRun)
             {
                 Console.WriteLine($"🔄 Running 'dotnet ef database update' for {contextName}...");
                 var psi = new ProcessStartInfo
                 {
                     FileName = "dotnet",
-                    Arguments = $"ef database update --project \"{projectPath}\" --context \"{contextName}\"",
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false
                 };
-                using var proc = Process.Start(psi);
-                if (proc != null)
+                foreach (var argument in new[] { "ef", "database", "update", "--project", projectPath, "--context", contextName })
+                    psi.ArgumentList.Add(argument);
+                using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet ef.");
                 {
-                    var output = await proc.StandardOutput.ReadToEndAsync();
-                    var error = await proc.StandardError.ReadToEndAsync();
-                    await proc.WaitForExitAsync();
+                    var stdout = proc.StandardOutput.ReadToEndAsync();
+                    var stderr = proc.StandardError.ReadToEndAsync();
+                    await Task.WhenAll(stdout, stderr, proc.WaitForExitAsync());
+                    var output = await stdout;
+                    var error = await stderr;
                     if (proc.ExitCode != 0)
                     {
                         Console.WriteLine("❌ 'dotnet ef database update' failed:");
@@ -110,8 +118,6 @@ public static class SquashHelper
                     Console.WriteLine("✅ Database updated successfully to latest migration!");
                 }
             }
-
-            var migrationSquasher = new MigrationSquasher(projectPath, contextName, migrationsFolder);
 
             if (dryRun)
             {

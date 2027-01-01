@@ -193,14 +193,14 @@ namespace MyApp.Migrations
     [DbContext(typeof(TestDbContext))]
     partial class TestDbContextModelSnapshot : ModelSnapshot
     {
-        protected override void BuildModel(ModelBuilder modelBuilder) { }
+        protected override void BuildModel(ModelBuilder modelBuilder) { modelBuilder.HasAnnotation(""ProductVersion"", ""11.0.1""); }
     }
 }";
 
         File.WriteAllText(Path.Combine(_migrationsDir, "20260101100000_Init.cs"), m1);
-        File.WriteAllText(Path.Combine(_migrationsDir, "20260101100000_Init.Designer.cs"), "// designer 1");
+        File.WriteAllText(Path.Combine(_migrationsDir, "20260101100000_Init.Designer.cs"), Designer("20260101100000_Init", "Init"));
         File.WriteAllText(Path.Combine(_migrationsDir, "20260102120000_AddOrders.cs"), m2);
-        File.WriteAllText(Path.Combine(_migrationsDir, "20260102120000_AddOrders.Designer.cs"), "// designer 2");
+        File.WriteAllText(Path.Combine(_migrationsDir, "20260102120000_AddOrders.Designer.cs"), Designer("20260102120000_AddOrders", "AddOrders"));
         File.WriteAllText(Path.Combine(_migrationsDir, "TestDbContextModelSnapshot.cs"), snapshot);
 
         var squasher = new MigrationSquasher(_projectFile, "TestDbContext", _migrationsDir);
@@ -220,6 +220,11 @@ namespace MyApp.Migrations
         var mergedContent = File.ReadAllText(Path.Combine(_migrationsDir, "20260102120000_AddOrders.cs"));
         Assert.Contains("Users", mergedContent);
         Assert.Contains("Orders", mergedContent);
+        foreach (var operation in new[] { "CreateTable", "DropTable" })
+            foreach (var table in new[] { "Users", "Orders" })
+                Assert.Contains($"{operation}(name: \"{table}\"", mergedContent);
+        Assert.True(mergedContent.IndexOf("CreateTable(name: \"Users\"", StringComparison.Ordinal) < mergedContent.IndexOf("CreateTable(name: \"Orders\"", StringComparison.Ordinal));
+        Assert.True(mergedContent.IndexOf("DropTable(name: \"Orders\"", StringComparison.Ordinal) < mergedContent.IndexOf("DropTable(name: \"Users\"", StringComparison.Ordinal));
 
         // The cleanup script must be generated
         var sqlScript = Path.Combine(_migrationsDir, "UpdateExistingDatabases.sql");
@@ -228,4 +233,81 @@ namespace MyApp.Migrations
         Assert.Contains("Kept migration (already applied): 20260102120000_AddOrders", sqlText);
         Assert.Contains("20260101100000_Init", sqlText);
     }
+    private static string Designer(string id, string cls, string context = "TestDbContext") =>
+        $$"""
+        using Microsoft.EntityFrameworkCore.Infrastructure;
+        using Microsoft.EntityFrameworkCore.Migrations;
+        namespace MyApp.Migrations;
+        [DbContext(typeof({{context}}))]
+        [Migration("{{id}}")]
+        partial class {{cls}} {}
+        """;
+
+    [Fact]
+    public async Task EmptyMigrationFolderFailsInsteadOfSucceeding()
+    {
+        var squasher = new MigrationSquasher(_projectFile, "TestDbContext", _migrationsDir);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => squasher.PreviewSquashAsync(null));
+        Assert.Equal(1, await EfMigrationSquasher.SquashHelper.SquashMigrationsAsync(_projectFile, "TestDbContext", _migrationsDir, null, true));
+    }
+
+    [Theory]
+    [InlineData("OtherDbContext", "MyApp.Migrations", "", false)]
+    [InlineData("TestDbContext", "Other.Migrations", "", false)]
+    [InlineData("TestDbContext", "MyApp.Migrations", "private int Helper() => 1;", false)]
+    [InlineData("TestDbContext", "MyApp.Migrations", "", true)]
+    public async Task UnsafeInputsFailBeforeMutation(string context, string ns, string helper, bool optimize)
+    {
+        const string id = "20260101100000_Init";
+        var file = Path.Combine(_migrationsDir, id + ".cs");
+        var code = "namespace " + ns + "; partial class Init : Migration { " + helper + " protected override void Up(MigrationBuilder migrationBuilder) {} protected override void Down(MigrationBuilder migrationBuilder) {} }";
+        File.WriteAllText(file, code);
+        File.WriteAllText(Path.Combine(_migrationsDir, id + ".Designer.cs"), Designer(id, "Init", context));
+        File.WriteAllText(Path.Combine(_migrationsDir, "TestDbContextModelSnapshot.cs"),
+            "namespace MyApp.Migrations; [DbContext(typeof(TestDbContext))] partial class TestDbContextModelSnapshot : ModelSnapshot { protected override void BuildModel(ModelBuilder modelBuilder) { modelBuilder.HasAnnotation(\"ProductVersion\", \"11.0.1\"); } }");
+        var squasher = new MigrationSquasher(_projectFile, "TestDbContext", _migrationsDir);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => squasher.SquashMigrationsAsync("Consolidated", optimize));
+        Assert.Equal(code, File.ReadAllText(file));
+        Assert.False(File.Exists(Path.Combine(_migrationsDir, "UpdateExistingDatabases.sql")));
+        Assert.Empty(Directory.GetDirectories(_tempDir, "MigrationsBackup_*"));
+    }
+
+    [Fact]
+    public void MultilineSqlAndTargetModelSurviveGeneration()
+    {
+        const string sql = "migrationBuilder.Sql(\"\"\"\n    SELECT N'first\n      second'\n    \"\"\");";
+        var parsed = MigrationParser.ParseMigration("class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) { " + sql + " } protected override void Down(MigrationBuilder migrationBuilder) {} }", "20260101100000_Init.cs");
+        var squasher = new MigrationSquasher(_projectFile, "TestDbContext", _migrationsDir);
+        var (migration, designer) = squasher.GenerateMigrationAndDesigner("Init", parsed.MigrationId,
+            [parsed], new ParsedModelSnapshot { BuildModelBody = "modelBuilder.Entity<Foo>();" }, "11.0.1", "MyApp.Migrations");
+        Assert.Contains(sql, migration);
+        Assert.Contains("modelBuilder.Entity<Foo>();", designer);
+    }
+
+    [Fact]
+    public void HistoryScriptIsPreviewOnlyAndRequiresOriginalIds()
+    {
+        var sql = MigrationSquasher.BuildHistoryScript("20270101100000_New",
+            new[] { "20260101100000_Init", "20260102100000_Orders" }, false, "11.0.1");
+        Assert.Contains("DECLARE @Apply bit = 0", sql);
+        Assert.Contains("@Present <> @Expected", sql);
+        Assert.Contains("THROW 50001", sql);
+        Assert.Contains("INNER JOIN @Original", sql);
+        Assert.Contains("ROLLBACK TRANSACTION", sql);
+        Assert.Contains("WHERE h.MigrationId <> @Target", sql);
+    }
+
+    [Fact]
+    public void ExplicitEmptyDownDoesNotInventRollbackOperations()
+    {
+        var parsed = MigrationParser.ParseMigration(
+            "class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) { migrationBuilder.CreateTable(\"X\"); } protected override void Down(MigrationBuilder migrationBuilder) {} }",
+            "20260101100000_Init.cs");
+        Assert.True(parsed.HasDownOverride);
+        var squasher = new MigrationSquasher(_projectFile, "TestDbContext", _migrationsDir);
+        var (migration, _) = squasher.GenerateMigrationAndDesigner("Init", parsed.MigrationId,
+            [parsed], new ParsedModelSnapshot(), "11.0.1", "MyApp.Migrations");
+        Assert.DoesNotContain("migrationBuilder.DropTable", migration);
+    }
+
 }

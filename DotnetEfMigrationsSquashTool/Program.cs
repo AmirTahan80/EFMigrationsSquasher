@@ -32,9 +32,9 @@ namespace EfMigrationSquasher
             // Set descriptions separately
             projectOption.Description = "Path to the project file containing DbContext";
             contextOption.Description = "DbContext class name";
-            nameOption.Description = "Name for the consolidated migration. If omitted, merges into the LAST existing migration (preserving its ID so existing databases require zero updates).";
+            nameOption.Description = "Name for the consolidated migration. If omitted, merges into the LAST existing migration (preserving its ID; only fully migrated databases may skip the consolidated Up).";
             dryRunOption.Description = "Show what would be done without making changes";
-            optimizeOption.Description = "Safely prune redundant operations (e.g. tables and columns created and subsequently dropped without raw SQL dependencies)";
+            optimizeOption.Description = "Preview pruning candidates with --dry-run only. Applying optimizations is disabled.";
             updateDbOption.Description = "Run 'dotnet ef database update' before merging migrations";
             migrationOption.Description = "Directory containing the Migrations folder or project (defaults to project directory)";
 

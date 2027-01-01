@@ -18,6 +18,7 @@ public class ParsedMigration
     public bool UpHasReturnStatement { get; init; }
     public string? DownBody { get; set; }
     public bool DownHasReturnStatement { get; init; }
+    public bool HasDownOverride { get; init; }
     public List<string> Usings { get; init; } = new();
     public List<string> ExtraMembers { get; init; } = new();
     public List<ReversedOperation> SynthesizedDownOperations { get; init; } = new();
@@ -41,7 +42,7 @@ public class ParsedModelSnapshot
 
 public static class MigrationParser
 {
-    private const string DefaultEfCoreVersion = "10.0.3";
+
 
     public static ParsedMigration ParseMigration(string sourceCode, string fileName)
     {
@@ -75,11 +76,14 @@ public static class MigrationParser
         bool upHasReturn = false;
         string? downBody = null;
         bool downHasReturn = false;
+        bool hasDownOverride = false;
         var extraMembers = new List<string>();
         var synthesizedDownOps = new List<ReversedOperation>();
 
         if (classDeclaration != null)
         {
+            // EF Core 11 prefixes generated class names with the migration timestamp.
+            className = classDeclaration.Identifier.ValueText;
             var upMethod = classDeclaration.Members
                 .OfType<MethodDeclarationSyntax>()
                 .FirstOrDefault(m => m.Identifier.Text == "Up" && m.Modifiers.Any(SyntaxKind.OverrideKeyword));
@@ -99,6 +103,7 @@ public static class MigrationParser
 
             if (downMethod != null)
             {
+                hasDownOverride = true;
                 (downBody, downHasReturn) = ExtractMethodBody(downMethod, sourceCode);
             }
 
@@ -125,6 +130,7 @@ public static class MigrationParser
             UpHasReturnStatement = upHasReturn,
             DownBody = downBody,
             DownHasReturnStatement = downHasReturn,
+            HasDownOverride = hasDownOverride,
             Usings = usings,
             ExtraMembers = extraMembers,
             SynthesizedDownOperations = synthesizedDownOps
@@ -179,7 +185,7 @@ public static class MigrationParser
         }
 
         string? buildModelBody = null;
-        string efCoreVersion = DefaultEfCoreVersion;
+        string? efCoreVersion = null;
 
         if (classDeclaration != null)
         {

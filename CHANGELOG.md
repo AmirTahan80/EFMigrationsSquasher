@@ -7,11 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Release 1.3.0 candidate
+- Target .NET 10 and .NET 11; build with SDK 11.0.101 and test both runtimes. Recognize the EF Core 11 timestamp-prefixed class names.
+- Validate migration and designer context/ID metadata before changing files.
+- Fail on empty migration sets, ambiguous snapshots, syntax errors, or mixed contexts.
+- SQL Server history guard is preview-only by default, refuses partial histories, and only permits exact-ID cleanup.
+- Stage source writes, preserve prior SQL in unique backups, and attempt restoration on write failure.
+- Preserve multiline migration literal contents and clarify rollback limitations.
+
 ### Added
 - Roslyn AST-based C# parsing (`Microsoft.CodeAnalysis.CSharp`) replacing fragile regex and brace-counter string logic.
 - Automated xUnit test suite (`DotnetEfMigrationsSquashTool.Tests`) covering migration parsing, down synthesis, file filtering, and return-statement isolation.
 - Automatic preservation of helper methods, constants, and custom class members from original migrations into the consolidated migration.
-- Merging migrations into the LAST existing migration by default (preserving its migration ID, timestamp, and name), ensuring databases that already ran migrations require zero schema changes and no manual SQL updates.
+- Merging migrations into the LAST existing migration by default (preserving its migration ID, timestamp, and name), so a database that has recorded the original final migration can skip the consolidated Up, subject to schema and history verification.
 - Optional '--update-database' flag to run 'dotnet ef database update' before merging.
 - Safe execution isolation for migration bodies containing early `return;` statements.
 - Safe redundant operation pruning with `--optimize` flag, automatically removing tables, columns, and indexes that were created and subsequently dropped while guarding against raw SQL references and foreign key constraints.
