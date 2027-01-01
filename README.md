@@ -1,6 +1,6 @@
 # EF Core Migrations Squasher
 
-EF Core Migrations Squasher is a .NET 10 command-line tool that replaces a project's timestamped Entity Framework Core migrations with one consolidated migration.
+EF Core Migrations Squasher is a .NET 10/11 command-line tool that replaces a project's timestamped Entity Framework Core migrations with one consolidated migration.
 
 It preserves the existing `Up` operations in chronological order, preserves `Down` operations in reverse order, keeps the current model snapshot, and creates a backup before changing any migration files.
 
@@ -9,8 +9,8 @@ It preserves the existing `Up` operations in chronological order, preserves `Dow
 
 ## Requirements
 
-- .NET 10 SDK
-- An EF Core 10 project
+- .NET 11 SDK to build from source; .NET 10 or .NET 11 runtime to run the packaged tool
+- An EF Core 10 or 11 project (conventional C# migrations; review custom code)
 - A conventional `Migrations` directory
 - Migration filenames that start with a 14-digit timestamp, such as `20260115123000_InitialCreate.cs`
 
@@ -18,7 +18,13 @@ The generated existing-database helper script targets SQL Server. Projects using
 
 ## Quick start
 
-### 1. Build the tool
+### 1. Install the tool (stable version)
+
+```bash
+dotnet tool install --global EFMigrationsSquasher
+```
+
+Or build the source with the .NET 11 SDK.
 
 From this repository:
 
@@ -31,7 +37,7 @@ dotnet build DotnetEfMigrationsSquashTool.sln -c Release
 Always begin with a dry run. It lists the migrations and files that would be replaced without changing the target project.
 
 ```bash
-dotnet run --project ./DotnetEfMigrationsSquashTool/DotnetEfMigrationsSquashTool.csproj -c Release -- \
+dotnet run --project ./DotnetEfMigrationsSquashTool/DotnetEfMigrationsSquashTool.csproj -f net11.0 -c Release -- \
   --project "./MyApp/MyApp.csproj" \
   --context "ApplicationDbContext" \
   --migration-root "./MyApp" \
@@ -42,7 +48,7 @@ dotnet run --project ./DotnetEfMigrationsSquashTool/DotnetEfMigrationsSquashTool
 On PowerShell, the same command can be written on one line:
 
 ```powershell
-dotnet run --project .\DotnetEfMigrationsSquashTool\DotnetEfMigrationsSquashTool.csproj -c Release -- --project ".\MyApp\MyApp.csproj" --context "ApplicationDbContext" --migration-root ".\MyApp" --name "InitialSchema" --dry-run
+dotnet run --project .\DotnetEfMigrationsSquashTool\DotnetEfMigrationsSquashTool.csproj -f net11.0 -c Release -- --project ".\MyApp\MyApp.csproj" --context "ApplicationDbContext" --migration-root ".\MyApp" --name "InitialSchema" --dry-run
 ```
 
 ### 3. Create the consolidated migration
@@ -50,7 +56,7 @@ dotnet run --project .\DotnetEfMigrationsSquashTool\DotnetEfMigrationsSquashTool
 After reviewing the dry-run output, repeat the command without `--dry-run`:
 
 ```bash
-dotnet run --project ./DotnetEfMigrationsSquashTool/DotnetEfMigrationsSquashTool.csproj -c Release -- \
+dotnet run --project ./DotnetEfMigrationsSquashTool/DotnetEfMigrationsSquashTool.csproj -f net11.0 -c Release -- \
   --project "./MyApp/MyApp.csproj" \
   --context "ApplicationDbContext" \
   --migration-root "./MyApp" \
@@ -70,9 +76,9 @@ ef-migrations-squash --project "./MyApp/MyApp.csproj" --context "ApplicationDbCo
 | `--project` | Yes | Path to the target `.csproj` file. |
 | `--context` | Yes | `DbContext` class name used by the generated designer. |
 | `--migration-root` | No | Directory containing the `Migrations` folder (defaults to `--project` directory). |
-| `--name` | No | Migration name. If omitted, merges into the **LAST existing migration** (preserving its ID so existing databases require zero updates). |
+| `--name` | No | Migration name. If omitted, merges into the **LAST existing migration** (preserving its ID; only fully migrated or already consolidated databases can skip the merged Up). |
 | `--dry-run` | No | Shows what would change without writing or deleting files. |
-| `--optimize` | No | Safely prunes redundant operations (e.g. tables and columns created and subsequently dropped without raw SQL dependencies). |
+| `--optimize` | No | Preview only. Requires `--dry-run`. |
 | `--update-database` | No | Runs `dotnet ef database update` before merging migrations. |
 | `--help` | No | Displays CLI help. |
 
@@ -100,12 +106,12 @@ use:
 When the squash runs, the tool:
 
 1. Finds conventional timestamp-prefixed migration files.
-2. Copies all migration C# files and the snapshot into `MigrationsBackup_<timestamp>` using the `.cs.bak` extension.
+2. Copies all migration C# files, the snapshot and prior history script into `MigrationsBackup_<timestamp>` using the `.cs.bak` extension.
 3. Combines non-empty `Up` bodies in chronological order.
 4. Combines non-empty `Down` bodies in reverse chronological order.
 5. Preserves required `using` directives and isolates each original migration body in its own scope.
-6. Removes the old migration and designer files while retaining the model snapshot.
-7. Creates one consolidated migration and matching designer.
+6. Validates source and designer metadata, stages generated files, then removes only original migration files while retaining the model snapshot. Mixed contexts or missing metadata fail closed.
+7. Creates one consolidated migration and matching designer, restoring source backups if the file update fails.
 8. Creates `Migrations/UpdateExistingDatabases.sql` for reviewing SQL Server migration-history changes.
 
 The resulting directory resembles:
@@ -143,7 +149,7 @@ Do not treat successful file generation as the end of testing. At minimum:
 
 An existing database already contains the schema created by the old migrations. It normally needs migration-history reconciliation so EF Core recognizes the consolidated migration.
 
-The generated `UpdateExistingDatabases.sql` is a reviewable starting point, not an automatically executed script. Its old-history deletion statement is deliberately commented out.
+The generated `UpdateExistingDatabases.sql` is a SQL Server history guard. It is preview-only by default (`@Apply = 0`) and refuses incomplete or inconsistent history. Only exact original IDs can be cleaned up, and only if explicitly enabled. It assumes the default dbo history table and cannot prove schema equivalence. Do not apply a consolidated migration to a partially migrated database; first use the original chain or a reviewed recovery plan. Rolling back the consolidated migration may undo the whole chain.
 
 Before using it:
 
@@ -157,25 +163,9 @@ Never run the existing-database history script on an empty database.
 
 ## Data migrations and custom code
 
-Some migrations contain more than `migrationBuilder` operations. They may instantiate a `DbContext`, query data, call external code, or save changes.
+Review both directions and compile the result before applying it. The tool rejects migration-level helper members, alias/static imports in migrations and inconsistent namespaces. Syntax checks cannot prove equivalent bindings or SQL behavior. Compare generated SQL and rehearse rollback on a disposable database.
 
-The squasher preserves that C# code and its imports, but you must review it carefully. Applying the consolidated migration or generating an EF SQL script can execute migration code and may open configured database connections.
-
-## Redundant operation pruning (`--optimize`)
-
-Over time, projects accumulate migrations that create temporary tables, add columns, or create indexes that are later dropped in subsequent migrations.
-
-By passing `--optimize`, the squasher analyzes the operation graph and prunes redundant pairs:
-- **Redundant Tables**: Tables created and subsequently dropped are removed from the consolidated migration.
-- **Redundant Columns**: Columns added to surviving tables and subsequently dropped are removed.
-- **Redundant Indexes**: Indexes created and subsequently dropped are removed.
-
-### Safety Guards
-The optimizer performs safety checks before pruning any operation:
-- **Raw SQL Check**: If any migration contains `migrationBuilder.Sql(...)` referencing the dropped table or column, it is **automatically retained** to prevent runtime failures in data migration scripts.
-- **Foreign Key Check**: If any surviving table references the dropped table, it is retained.
-
-Run with `--optimize --dry-run` to preview the optimization report without modifying any files.
+Use `--optimize --dry-run` for advisory output only. Applying pruning is disabled because removing Up operations can invalidate explicit Down operations or custom SQL.
 
 ## Recovery
 

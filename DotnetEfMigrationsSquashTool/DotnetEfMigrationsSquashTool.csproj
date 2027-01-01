@@ -2,16 +2,16 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     
     <!-- NuGet Package Metadata -->
     <PackageId>EFMigrationsSquasher</PackageId>
     <Title>EF Core Migrations Squasher</Title>
-    <Version>1.1.0</Version>
+    <Version>1.3.0</Version>
     <Authors>AmirTahan80</Authors>
-    <Description>A powerful CLI tool to consolidate multiple Entity Framework Core migrations into a single migration. Automatically extracts Up and Down methods while maintaining full schema history and rollback capability.</Description>
+    <Description>A powerful CLI tool to consolidate multiple Entity Framework Core migrations into a single migration. Consolidates Up and Down operations for review, with backups and guarded migration history guidance.</Description>
     <PackageTags>ef-core;migrations;dotnet;cli;entity-framework;database;squash</PackageTags>
     <RepositoryUrl>https://github.com/AmirTahan80/EFMigrationsSquasher</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
@@ -29,11 +29,6 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.3" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.3">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-    </PackageReference>
     <PackageReference Include="System.CommandLine" Version="2.0.0" />
   </ItemGroup>
 

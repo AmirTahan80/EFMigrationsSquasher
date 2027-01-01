@@ -6,10 +6,13 @@ using System.Threading.Tasks;
 using System.Text;
 using System.Text.RegularExpressions;
 using EfMigrationSquasher.Core;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 public class MigrationSquasher
 {
-    private const string DefaultEfCoreVersion = "10.0.3";
+
     private readonly string _projectPath;
     private readonly string _contextName;
     private readonly string _migrationsFolder;
@@ -28,10 +31,10 @@ public class MigrationSquasher
         var migrations = GetExistingMigrationFiles();
         if (migrations.Count == 0)
         {
-            Console.WriteLine("❌ No migrations found to squash!");
-            return;
+            throw new InvalidOperationException("No migrations found to squash.");
         }
 
+        ValidateInputs(migrations);
         Console.WriteLine($"📋 Found {migrations.Count} existing migrations:");
         foreach (var migration in migrations)
         {
@@ -43,7 +46,7 @@ public class MigrationSquasher
         {
             var lastMigration = Path.GetFileNameWithoutExtension(migrations.Last());
             Console.WriteLine($"\n🎯 Target: Merge all migrations into LAST migration '{lastMigration}'");
-            Console.WriteLine("   (Preserves migration ID in __EFMigrationsHistory; zero database impact on existing DBs)");
+            Console.WriteLine("   (Preserves the last ID; only fully migrated or already consolidated databases can skip the merged Up.)");
         }
         else
         {
@@ -87,26 +90,17 @@ public class MigrationSquasher
             var migrationFiles = GetExistingMigrationFiles();
             if (migrationFiles.Count == 0)
             {
-                Console.WriteLine("❌ No migrations found to squash!");
-                return;
+                throw new InvalidOperationException("No migrations found to squash.");
             }
 
             Console.WriteLine($"📋 Found {migrationFiles.Count} migrations to squash");
 
             bool isMergeIntoLast = string.IsNullOrWhiteSpace(migrationName);
 
-            // Step 2: Create backup
-            await CreateBackupAsync();
-
-            // Step 3: Get current model snapshot
-            var (snapshotContent, snapshotPath) = GetModelSnapshot();
-            var parsedSnapshot = !string.IsNullOrWhiteSpace(snapshotContent)
-                ? MigrationParser.ParseModelSnapshot(snapshotContent)
-                : new ParsedModelSnapshot { EfCoreVersion = DefaultEfCoreVersion };
-
-            var efCoreVersion = parsedSnapshot.EfCoreVersion ?? DefaultEfCoreVersion;
-            var migrationNamespace = parsedSnapshot.Namespace
-                ?? $"{Path.GetFileNameWithoutExtension(_projectPath)}.Migrations";
+            // Validate all input before changing anything.
+            var parsedSnapshot = ValidateInputs(migrationFiles);
+            var efCoreVersion = parsedSnapshot.EfCoreVersion!;
+            var migrationNamespace = parsedSnapshot.Namespace!;
 
             Console.WriteLine($"📦 EF Core product version: {efCoreVersion}");
 
@@ -121,15 +115,9 @@ public class MigrationSquasher
             }
 
             if (optimize)
-            {
-                var optResult = OperationOptimizer.Optimize(parsedMigrations);
-                PrintOptimizationReport(optResult);
-            }
+                throw new InvalidOperationException("Optimization is preview-only. Use --optimize --dry-run. Pruning may invalidate Down or custom SQL.");
 
-            // Step 5: Remove old migration files safely
-            RemoveOldMigrations(migrationName);
-
-            // Step 6: Create or overwrite consolidated migration with both Up and Down
+            // Prepare consolidated migration and history guidance before touching files.
             string targetMigrationId;
             string targetClassName;
 
@@ -157,24 +145,53 @@ public class MigrationSquasher
                 migrationNamespace);
 
             var migrationFile = Path.Combine(_migrationsFolder, $"{targetMigrationId}.cs");
-            await File.WriteAllTextAsync(migrationFile, migrationContent);
-            Console.WriteLine($"✅ Saved: {Path.GetFileName(migrationFile)}");
-
             var designerFile = Path.Combine(_migrationsFolder, $"{targetMigrationId}.Designer.cs");
-            await File.WriteAllTextAsync(designerFile, designerContent);
-            Console.WriteLine($"✅ Saved: {Path.GetFileName(designerFile)}");
+            var scriptFile = Path.Combine(_migrationsFolder, "UpdateExistingDatabases.sql");
+            if (!isMergeIntoLast && (File.Exists(migrationFile) || File.Exists(designerFile)))
+                throw new InvalidOperationException("Target migration files already exist.");
+            ValidateSyntax(migrationContent, migrationFile);
+            ValidateSyntax(designerContent, designerFile);
 
-            // Step 7: Generate database update / cleanup script
-            if (isMergeIntoLast)
+            var historyScript = BuildHistoryScript(targetMigrationId,
+                parsedMigrations.Select(m => m.MigrationId).ToList(), isMergeIntoLast, efCoreVersion);
+            var backupFolder = await CreateBackupAsync();
+            var outputs = new Dictionary<string, string>
             {
-                var earlierMigrations = parsedMigrations.Take(parsedMigrations.Count - 1).ToList();
-                GenerateHistoryCleanupScript(targetMigrationId, earlierMigrations, efCoreVersion);
-            }
-            else
+                [migrationFile] = migrationContent,
+                [designerFile] = designerContent,
+                [scriptFile] = historyScript
+            };
+            var staged = new Dictionary<string, string>();
+            try
             {
-                GenerateDatabaseUpdateScript(migrationName!, targetMigrationId, efCoreVersion);
+                foreach (var (path, content) in outputs)
+                {
+                    var stage = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    staged[path] = stage;
+                    await File.WriteAllTextAsync(stage, content);
+                }
+                foreach (var (path, stage) in staged)
+                    File.Move(stage, path, overwrite: true);
+                RemoveOldMigrations(migrationName, migrationFiles);
             }
-
+            catch
+            {
+                // Restore exactly the backed-up files, and remove newly created outputs.
+                foreach (var path in outputs.Keys)
+                {
+                    if (!File.Exists(Path.Combine(backupFolder, Path.GetFileName(path) + ".bak")))
+                        File.Delete(path);
+                }
+                foreach (var backup in Directory.GetFiles(backupFolder, "*.bak"))
+                    File.Copy(backup, Path.Combine(_migrationsFolder,
+                        Path.GetFileNameWithoutExtension(backup)), overwrite: true);
+                throw;
+            }
+            finally
+            {
+                foreach (var stage in staged.Values)
+                    File.Delete(stage);
+            }
             Console.WriteLine();
             Console.WriteLine("✅ Migration squash completed successfully!");
             Console.WriteLine();
@@ -182,13 +199,13 @@ public class MigrationSquasher
             if (isMergeIntoLast)
             {
                 Console.WriteLine("1. Review the merged migration");
-                Console.WriteLine("2. Existing databases already recognize this migration (zero DB changes will be applied)");
-                Console.WriteLine("3. Optionally run the SQL script to clean up folded-away migration IDs from __EFMigrationsHistory");
+                Console.WriteLine("2. Verify the previous last migration is recorded before applying future migrations; do not upgrade a partially migrated database.");
+                Console.WriteLine("3. Review the generated SQL guard on a disposable database; rolling back the consolidated migration may undo the entire chain.");
             }
             else
             {
                 Console.WriteLine("1. Review the generated consolidated migration");
-                Console.WriteLine("2. Update existing databases using the generated SQL script");
+                Console.WriteLine("2. Use the generated preview-only history guard on a disposable copy of a fully migrated database before any manual reconciliation.");
                 Console.WriteLine("3. Test thoroughly before deploying to production");
             }
             Console.WriteLine();
@@ -243,15 +260,15 @@ public class MigrationSquasher
         return filesToRemove;
     }
 
-    private async Task CreateBackupAsync()
+    private async Task<string> CreateBackupAsync()
     {
-        var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+        var timestamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff") + "_" + Guid.NewGuid().ToString("N")[..8];
         var backupFolder = Path.Combine(_projectDirectory, $"MigrationsBackup_{timestamp}");
 
         Console.WriteLine($"💾 Creating backup in: {backupFolder}");
         Directory.CreateDirectory(backupFolder);
 
-        foreach (var file in Directory.GetFiles(_migrationsFolder, "*.cs"))
+        foreach (var file in Directory.GetFiles(_migrationsFolder, "*.cs").Concat(Directory.GetFiles(_migrationsFolder, "UpdateExistingDatabases.sql")))
         {
             var fileName = Path.GetFileName(file);
             var backupPath = Path.Combine(backupFolder, $"{fileName}.bak");
@@ -260,44 +277,104 @@ public class MigrationSquasher
 
         Console.WriteLine($"✅ Backup created with {Directory.GetFiles(backupFolder).Length} files");
         await Task.CompletedTask;
+        return backupFolder;
     }
 
-    private (string Content, string? FilePath) GetModelSnapshot()
+    // Require an unambiguous, conventional migration folder. Mixed contexts must be split first.
+    public ParsedModelSnapshot ValidateInputs(IReadOnlyList<string> migrationFiles)
     {
-        if (!Directory.Exists(_migrationsFolder))
-            return (string.Empty, null);
+        if (migrationFiles.Count == 0)
+            throw new InvalidOperationException("No migrations found to squash.");
+        var snapshots = Directory.GetFiles(_migrationsFolder, "*ModelSnapshot.cs");
+        if (snapshots.Length != 1)
+            throw new InvalidOperationException("Expected exactly one model snapshot. Use a distinct migration directory for each DbContext.");
+        var snapshotSource = File.ReadAllText(snapshots[0]);
+        ValidateSyntax(snapshotSource, snapshots[0]);
+        var snapshot = MigrationParser.ParseModelSnapshot(snapshotSource);
+        if (!ContextMatches(snapshot.DbContextName) || string.IsNullOrWhiteSpace(snapshot.Namespace)
+            || string.IsNullOrWhiteSpace(snapshot.EfCoreVersion))
+            throw new InvalidOperationException("The snapshot does not identify the requested DbContext, namespace and EF Core version.");
+        var snapshotRoot = CSharpSyntaxTree.ParseText(snapshotSource).GetRoot();
+        if (!snapshotRoot.DescendantNodes().OfType<MethodDeclarationSyntax>()
+            .Any(m => m.Identifier.ValueText == "BuildModel" && m.Modifiers.Any(SyntaxKind.OverrideKeyword) && (m.Body != null || m.ExpressionBody != null)))
+            throw new InvalidOperationException("The model snapshot has no valid BuildModel override.");
 
-        var contextSnapshotPattern = $"*{_contextName}ModelSnapshot.cs";
-        var contextSnapshot = Directory.GetFiles(_migrationsFolder, contextSnapshotPattern).FirstOrDefault();
-
-        if (contextSnapshot != null && File.Exists(contextSnapshot))
+        foreach (var file in migrationFiles)
         {
-            Console.WriteLine($"📸 Found model snapshot matching context: {Path.GetFileName(contextSnapshot)}");
-            return (File.ReadAllText(contextSnapshot), contextSnapshot);
-        }
+            var id = Path.GetFileNameWithoutExtension(file);
+            var suffix = id[(id.IndexOf('_') + 1)..];
+            var source = File.ReadAllText(file);
+            ValidateSyntax(source, file);
+            var root = CSharpSyntaxTree.ParseText(source).GetRoot();
+            var classes = root.DescendantNodes().OfType<ClassDeclarationSyntax>()
+                .Where(c => (c.Identifier.ValueText == suffix || c.Identifier.ValueText == "_" + id)
+                    && SyntaxFacts.IsValidIdentifier(c.Identifier.ValueText)).ToArray();
+            if (classes.Length != 1 || new[] { "Up", "Down" }.Any(name => !classes[0].Members.OfType<MethodDeclarationSyntax>()
+                .Any(m => m.Identifier.ValueText == name && m.Modifiers.Any(SyntaxKind.OverrideKeyword)
+                    && m.ParameterList.Parameters.Count == 1 && m.ParameterList.Parameters[0].Identifier.ValueText == "migrationBuilder"
+                    && (m.Body != null || m.ExpressionBody != null))))
+                throw new InvalidOperationException($"Unsupported or incomplete migration class: {id}. Expected conventional Up/Down methods.");
+            static bool SameNamespace(SyntaxNode node, string expected) =>
+                string.Join(".", node.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
+                    .Reverse().Select(n => n.Name.ToString())) == expected;
 
-        var allSnapshots = Directory.GetFiles(_migrationsFolder, "*ModelSnapshot.cs");
-        if (allSnapshots.Length == 1)
-        {
-            Console.WriteLine($"📸 Found model snapshot: {Path.GetFileName(allSnapshots[0])}");
-            return (File.ReadAllText(allSnapshots[0]), allSnapshots[0]);
-        }
-        else if (allSnapshots.Length > 1)
-        {
-            var names = string.Join(", ", allSnapshots.Select(Path.GetFileName));
-            throw new InvalidOperationException(
-                $"Multiple model snapshots found ({names}). Please specify the exact --context name that matches your snapshot.");
-        }
+            if (!SameNamespace(classes[0], snapshot.Namespace!) ||
+                root.DescendantNodes().OfType<BaseTypeDeclarationSyntax>().Count() != 1 ||
+                classes[0].Members.Count != 2 ||
+                root.DescendantNodes().OfType<UsingDirectiveSyntax>().Any(u => u.Alias != null || u.StaticKeyword.IsKind(SyntaxKind.StaticKeyword)))
+                throw new InvalidOperationException($"Unsupported namespace, helper member or import in {id}. Keep the original migrations.");
 
-        Console.WriteLine("⚠️  No model snapshot found");
-        return (string.Empty, null);
+            string designer = Path.Combine(_migrationsFolder, id + ".Designer.cs");
+            if (!File.Exists(designer))
+                throw new InvalidOperationException($"Missing designer metadata for {id}.");
+            var designerSource = File.ReadAllText(designer);
+            ValidateSyntax(designerSource, designer);
+            var designerRoot = CSharpSyntaxTree.ParseText(designerSource).GetRoot();
+            var matches = designerRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
+                .Where(c => c.Identifier.ValueText == classes[0].Identifier.ValueText).ToArray();
+            if (matches.Length != 1 || !SameNamespace(matches[0], snapshot.Namespace!) || matches[0].Members.Any(m => m is not MethodDeclarationSyntax method || method.Identifier.ValueText != "BuildTargetModel"))
+                throw new InvalidOperationException($"Designer does not identify migration class {id}.");
+            var attrs = matches[0].AttributeLists.SelectMany(l => l.Attributes).ToList();
+            var context = attrs.Where(a => a.Name.ToString().Split('.').Last() is "DbContext" or "DbContextAttribute")
+                .Select(a => a.ArgumentList?.Arguments.FirstOrDefault()?.Expression as TypeOfExpressionSyntax)
+                .Select(a => a?.Type.ToString()).ToArray();
+            var migrationIds = attrs.Where(a => a.Name.ToString().Split('.').Last() is "Migration" or "MigrationAttribute")
+                .Select(a => a.ArgumentList?.Arguments.FirstOrDefault()?.Expression as LiteralExpressionSyntax)
+                .Select(a => a?.Token.ValueText).ToArray();
+            bool conflictingQualifiedContext = context.Length == 1 && context[0]?.Contains('.') == true
+                && snapshot.DbContextName?.Contains('.') == true
+                && context[0]!.Replace("global::", "") != snapshot.DbContextName!.Replace("global::", "");
+            if (context.Length != 1 || !ContextMatches(context[0]) || conflictingQualifiedContext || migrationIds.Length != 1 || migrationIds[0] != id)
+                throw new InvalidOperationException($"Migration {id} has ambiguous or mismatched DbContext or migration ID. No files changed.");
+        }
+        return snapshot;
     }
 
-    private void RemoveOldMigrations(string? newMigrationName = null)
+    private bool ContextMatches(string? declared)
+    {
+        if (string.IsNullOrWhiteSpace(declared)) return false;
+        declared = declared.Replace("global::", "");
+        var requested = _contextName.Replace("global::", "");
+        return declared == requested || (!requested.Contains('.') && declared.Split('.').Last() == requested);
+    }
+
+    private static void ValidateSyntax(string source, string path)
+    {
+        var errors = CSharpSyntaxTree.ParseText(source).GetDiagnostics()
+            .Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
+        if (errors.Length > 0)
+            throw new InvalidOperationException($"C# syntax errors in {Path.GetFileName(path)}: {errors[0].GetMessage()}");
+    }
+
+    private void RemoveOldMigrations(string? newMigrationName, IReadOnlyList<string> originalFiles)
     {
         Console.WriteLine("🗑️  Removing old migration files...");
 
-        var filesToRemove = GetFilesToRemove(newMigrationName);
+        var sourceFiles = string.IsNullOrWhiteSpace(newMigrationName)
+            ? originalFiles.Take(originalFiles.Count - 1) : originalFiles;
+        var filesToRemove = sourceFiles.SelectMany(file => new[] {
+            file, Path.Combine(_migrationsFolder, Path.GetFileNameWithoutExtension(file) + ".Designer.cs")
+        }).Where(File.Exists).ToList();
         foreach (var file in filesToRemove)
         {
             Console.WriteLine($"   Removing: {Path.GetFileName(file)}");
@@ -351,7 +428,7 @@ public class MigrationSquasher
 
         // 2. Build Down method content
         var consolidatedDown = new StringBuilder();
-        var hasExplicitDown = parsedMigrations.Any(m => !string.IsNullOrWhiteSpace(m.DownBody));
+        var hasExplicitDown = parsedMigrations.Any(m => m.HasDownOverride || !string.IsNullOrWhiteSpace(m.DownBody));
 
         if (hasExplicitDown)
         {
@@ -534,165 +611,68 @@ namespace {migrationNamespace}
         return (migrationContent, designerContent);
     }
 
-    private static string Indent(string code, int spaces)
+    private static string Indent(string code, int spaces) =>
+        new string(' ', spaces) + code; // Preserve multiline literal contents.
+
+    public static string BuildHistoryScript(string targetId, IReadOnlyList<string> originalIds, bool keepLast, string efCoreVersion)
     {
-        var indent = new string(' ', spaces);
-        var lines = code.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
-        return string.Join(Environment.NewLine, lines.Select(line => string.IsNullOrWhiteSpace(line) ? string.Empty : $"{indent}{line.TrimEnd()}"));
-    }
-
-    private void GenerateHistoryCleanupScript(string keptMigrationId, List<ParsedMigration> removedMigrations, string efCoreVersion)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine("-- ===============================================");
-        sb.AppendLine("-- EF Core Migration Merge - History Cleanup Script");
-        sb.AppendLine($"-- Generated: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC");
-        sb.AppendLine($"-- Kept migration (already applied): {keptMigrationId}");
-        sb.AppendLine("-- Author: AmirTahan80");
-        sb.AppendLine("-- ===============================================");
-        sb.AppendLine("--");
-        sb.AppendLine("-- This script removes older folded-away migration IDs from __EFMigrationsHistory.");
-        sb.AppendLine("-- The database schema is ALREADY UP TO DATE because the last migration ID was kept.");
-        sb.AppendLine("-- Databases that already have this migration ID will NOT re-apply any schema changes.");
-        sb.AppendLine("--");
-        sb.AppendLine("-- ⚠️  BACKUP your database before running this script.");
-        sb.AppendLine("-- ===============================================");
-        sb.AppendLine();
-        sb.AppendLine("PRINT 'Starting EF Core migration history cleanup...';");
-        sb.AppendLine();
-        sb.AppendLine("-- Step 1: Review current history");
-        sb.AppendLine("SELECT MigrationId, ProductVersion FROM __EFMigrationsHistory ORDER BY MigrationId;");
-        sb.AppendLine();
-
-        if (removedMigrations.Count > 0)
-        {
-            sb.AppendLine("-- Step 2: Remove the folded-away migration IDs (the kept migration stays).");
-            sb.AppendLine("-- Uncomment after backup:");
-            sb.AppendLine("-- DELETE FROM __EFMigrationsHistory");
-            sb.AppendLine("-- WHERE MigrationId IN (");
-            for (int i = 0; i < removedMigrations.Count; i++)
-            {
-                var comma = i < removedMigrations.Count - 1 ? "," : "";
-                sb.AppendLine($"--   '{removedMigrations[i].MigrationId}'{comma}");
-            }
-            sb.AppendLine("-- );");
-            sb.AppendLine();
-        }
-        else
-        {
-            sb.AppendLine("-- Nothing to remove: only one migration existed.");
-            sb.AppendLine();
-        }
-
-        sb.AppendLine("-- Step 3: Verify (the kept migration should remain)");
-        sb.AppendLine("SELECT MigrationId, ProductVersion FROM __EFMigrationsHistory ORDER BY MigrationId;");
-        sb.AppendLine();
-        sb.AppendLine("PRINT 'History cleanup completed. Schema unchanged.';");
-        sb.AppendLine();
-        sb.AppendLine("-- ===============================================");
-        sb.AppendLine("-- NON-SQL SERVER PROVIDERS (PostgreSQL, SQLite, MySQL)");
-        sb.AppendLine("-- ===============================================");
-        if (removedMigrations.Count > 0)
-        {
-            var idList = string.Join(", ", removedMigrations.Select(m => $"'{m.MigrationId}'"));
-            sb.AppendLine($"-- PostgreSQL / SQLite: DELETE FROM \"__EFMigrationsHistory\" WHERE \"MigrationId\" IN ({idList});");
-            sb.AppendLine($"-- MySQL / MariaDB:    DELETE FROM `__EFMigrationsHistory` WHERE `MigrationId` IN ({idList});");
-        }
-        sb.AppendLine("-- ===============================================");
-
-        var scriptFile = Path.Combine(_migrationsFolder, "UpdateExistingDatabases.sql");
-        File.WriteAllText(scriptFile, sb.ToString());
-        Console.WriteLine($"📄 Generated history cleanup script: {Path.GetFileName(scriptFile)}");
-    }
-
-    private void GenerateDatabaseUpdateScript(string migrationName, string migrationId, string efCoreVersion)
-    {
-        var scriptContent = $@"-- ===============================================
--- EF Core Migration Squash - Database Update Script
--- Generated: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC
--- Migration: {migrationName}
--- Migration ID: {migrationId}
--- EF Core Version: {efCoreVersion}
--- ===============================================
---
--- This script updates existing databases after migration squashing.
--- 
--- ⚠️  IMPORTANT INSTRUCTIONS:
--- 1. BACKUP your database before running this script
--- 2. This script is for databases that already have your schema
--- 3. Do NOT run this on new/empty databases
--- 4. Test on a development/staging database first
---
--- ===============================================
-
-PRINT 'Starting EF Core Migration History Update...';
-PRINT 'Migration: {migrationName}';
-PRINT 'MigrationId: {migrationId}';
-PRINT 'Generated: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC';
-PRINT '';
-
--- Step 1: Check current migration state
-PRINT '=== Current Migration History ===';
-IF EXISTS (SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '__EFMigrationsHistory')
-BEGIN
-    SELECT MigrationId, ProductVersion FROM __EFMigrationsHistory ORDER BY MigrationId;
-END
-ELSE
-BEGIN
-    PRINT 'No __EFMigrationsHistory table found. This might be a new database.';
-END
-
-PRINT '';
-PRINT '=== Updating Migration History ===';
-
--- Step 2: Clear old migration history for this DbContext (UNCOMMENT AFTER BACKUP!)
--- ⚠️  UNCOMMENT THE NEXT LINE ONLY AFTER YOU'VE BACKED UP YOUR DATABASE
--- DELETE FROM __EFMigrationsHistory WHERE MigrationId <> '{migrationId}';
-
--- Step 3: Add the new consolidated migration as 'applied'
--- This tells EF Core that this migration has already been applied to this database
-IF NOT EXISTS (SELECT 1 FROM __EFMigrationsHistory WHERE MigrationId = '{migrationId}')
-BEGIN
-    INSERT INTO __EFMigrationsHistory (MigrationId, ProductVersion) 
-    VALUES ('{migrationId}', '{efCoreVersion}');
-    PRINT 'Added consolidated migration {migrationId} to __EFMigrationsHistory.';
-END
-ELSE
-BEGIN
-    PRINT 'Consolidated migration {migrationId} is already recorded in __EFMigrationsHistory.';
-END
-
--- Step 4: Verify the update
-PRINT '';
-PRINT '=== Updated Migration History ===';
-SELECT MigrationId, ProductVersion FROM __EFMigrationsHistory ORDER BY MigrationId;
-
-PRINT '';
-PRINT 'Migration history update completed successfully!';
-PRINT 'Your database now recognizes the consolidated migration: {migrationName}';
-
--- ===============================================
--- NON-SQL SERVER PROVIDERS (PostgreSQL, SQLite, MySQL)
--- ===============================================
--- PostgreSQL:
---   INSERT INTO ""__EFMigrationsHistory"" (""MigrationId"", ""ProductVersion"")
---   VALUES ('{migrationId}', '{efCoreVersion}')
---   ON CONFLICT (""MigrationId"") DO NOTHING;
---
--- SQLite:
---   INSERT OR IGNORE INTO ""__EFMigrationsHistory"" (""MigrationId"", ""ProductVersion"")
---   VALUES ('{migrationId}', '{efCoreVersion}');
---
--- MySQL / MariaDB:
---   INSERT IGNORE INTO `__EFMigrationsHistory` (`MigrationId`, `ProductVersion`)
---   VALUES ('{migrationId}', '{efCoreVersion}');
--- ===============================================
-";
-
-        var scriptFile = Path.Combine(_migrationsFolder, "UpdateExistingDatabases.sql");
-        File.WriteAllText(scriptFile, scriptContent);
-
-        Console.WriteLine($"📄 Generated database update script: {Path.GetFileName(scriptFile)}");
+        if (originalIds.Count == 0 || originalIds.Distinct(StringComparer.Ordinal).Count() != originalIds.Count)
+            throw new ArgumentException("Expected a non-empty list of unique original migration IDs.");
+        if (keepLast != originalIds.Contains(targetId, StringComparer.Ordinal))
+            throw new ArgumentException("Invalid migration target.");
+        static string Quote(string value) => "N'" + value.Replace("'", "''") + "'";
+        string values = string.Join(",\n", originalIds.Select(id => $"({Quote(id)})"));
+        string target = Quote(targetId);
+        string version = Quote(efCoreVersion);
+        return $"""
+-- EF Core consolidation history guard for SQL Server (default dbo history table).
+-- For new databases apply the consolidated migration normally; never run this script.
+-- Back up and verify schema/data on a disposable copy. History cannot prove schema equivalence.
+-- Kept migration (already applied): {(keepLast ? targetId : "(new ID)")}
+-- Default: PREVIEW ONLY. Never use on a shared/custom history table without adaptation.
+-- Set @Apply = 1 only after all original migrations and schema have been independently verified.
+-- Optional @CleanupOldIds only deletes exact folded IDs, never unrelated history.
+-- Rolling back the consolidated migration may undo the entire chain.
+SET XACT_ABORT ON;
+DECLARE @Apply bit = 0;
+DECLARE @CleanupOldIds bit = 0;
+DECLARE @Target nvarchar(150) = {target};
+DECLARE @KeepLast bit = {(keepLast ? 1 : 0)};
+DECLARE @Original TABLE (MigrationId nvarchar(150) PRIMARY KEY);
+INSERT INTO @Original (MigrationId) VALUES
+{values};
+IF OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') IS NULL
+    THROW 50000, 'Migration history table not found. Do not reconcile a fresh or custom-history database.', 1;
+BEGIN TRY
+    BEGIN TRANSACTION;
+    DECLARE @Expected int = (SELECT COUNT(*) FROM @Original);
+    DECLARE @Present int = (SELECT COUNT(*) FROM dbo.__EFMigrationsHistory h WITH (UPDLOCK,HOLDLOCK)
+        INNER JOIN @Original o ON h.MigrationId = o.MigrationId);
+    DECLARE @HasTarget bit = CASE WHEN EXISTS (
+        SELECT 1 FROM dbo.__EFMigrationsHistory WITH (UPDLOCK,HOLDLOCK) WHERE MigrationId = @Target
+    ) THEN 1 ELSE 0 END;
+    IF @HasTarget = 0 AND (@KeepLast = 1 OR @Present <> @Expected)
+        THROW 50001, 'Partial or unsupported migration history. Apply the original chain first; no history was changed.', 1;
+    IF @HasTarget = 1 AND @Present <> @Expected AND @Present <> CASE WHEN @KeepLast = 1 THEN 1 ELSE 0 END
+        THROW 50002, 'Inconsistent migration history. Manual review required.', 1;
+    SELECT @Expected AS ExpectedOriginalIds, @Present AS PresentOriginalIds, @HasTarget AS TargetRecorded, @Apply AS ApplyChanges;
+    IF @Apply = 1
+    BEGIN
+        IF @HasTarget = 0
+            INSERT INTO dbo.__EFMigrationsHistory (MigrationId, ProductVersion) VALUES (@Target, {version});
+        IF @CleanupOldIds = 1 AND @Present = @Expected
+            DELETE h FROM dbo.__EFMigrationsHistory h INNER JOIN @Original o ON h.MigrationId = o.MigrationId
+            WHERE h.MigrationId <> @Target;
+        COMMIT TRANSACTION;
+    END
+    ELSE
+        ROLLBACK TRANSACTION;
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+    THROW;
+END CATCH;
+""";
     }
 
     private static void PrintOptimizationReport(OptimizationResult result)

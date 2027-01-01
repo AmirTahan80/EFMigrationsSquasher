@@ -1,0 +1,25 @@
+name: Community CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - run: dotnet restore DotnetEfMigrationsSquashTool.sln
+      - run: dotnet test DotnetEfMigrationsSquashTool.sln -c Release --no-restore
+      - run: dotnet build TestEfApp/TestApp/TestApp.csproj -c Release
+      - run: dotnet pack DotnetEfMigrationsSquashTool/DotnetEfMigrationsSquashTool.csproj -c Release --no-build -o artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: community-packages
+          path: artifacts/

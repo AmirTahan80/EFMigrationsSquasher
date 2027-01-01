@@ -231,4 +231,19 @@ namespace MyApp.Migrations
         Assert.Contains(dropTables, t => t.Code == "migrationBuilder.DropTable(name: \"Departments\");");
         Assert.Contains(dropTables, t => t.Code == "migrationBuilder.DropTable(name: \"Employees\");");
     }
+    [Fact]
+    public void ParseMigration_PreservesEf11TimestampPrefixedClass()
+    {
+        const string id = "20270101100000_AddStock";
+        var source = $$"""
+        namespace MyApp.Migrations;
+        public partial class _{{id}} : Migration
+        {
+            protected override void Up(MigrationBuilder migrationBuilder) {}
+            protected override void Down(MigrationBuilder migrationBuilder) {}
+        }
+        """;
+        Assert.Equal("_" + id, MigrationParser.ParseMigration(source, id + ".cs").ClassName);
+    }
+
 }
